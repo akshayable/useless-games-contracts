@@ -59,6 +59,14 @@ typedef struct {
   Key player[16], commitment[2], sample;
 } Round;
 _Static_assert(sizeof(Round) == SPACE, "state size");
+// Jackpot v2 extends the legacy prefix. count = tickets, reserved[0] = wallets.
+// Ticket numbers remain stable on top-up. Each wallet has a single refund claim.
+typedef struct {
+  Round header;
+  Key wallets[200];
+  u8 quantities[200], claimed[200], ticket_owner[200];
+} Draw;
+_Static_assert(sizeof(Draw) == 7704, "draw size");
 _Static_assert(sizeof(Account) == 56, "account ABI");
 INLINE int same(const Key *x, const Key *y) {
   return x->a == y->a && x->b == y->b && x->c == y->c && x->d == y->d;
@@ -174,19 +182,32 @@ u64 entrypoint(u8 *p) {
     h->ix = (Ix){a[3].key, h->meta, 3, h->data, 10};
     return sol_invoke_signed_c(&h->ix, a, n, &h->group, 1);
   }
-  CHECK(a->writable && a->len == SPACE && same(a->owner, pid), 4);
+  int large = a->len == sizeof(Draw);
+  Draw *draw = (Draw *)a->data;
+  CHECK(a->writable && (large || a->len == SPACE) && same(a->owner, pid), 4);
   Round *r = (Round *)a->data;
   CHECK(!sol_get_clock_sysvar(h->clock), 5);
   u64 t = h->clock[4];
   CHECK(t < 100000000000ULL, 6);
   if (op == INIT) {
-    CHECK(n == 5 && len == 6 && a->signer && !r->tag, 7);
-    for (u32 i = 0; i < SPACE / 8; i++)
+    CHECK(n == 5 && (len == 6 || len == 8) && a->signer && !r->tag, 7);
+    for (u32 i = 0; i < a->len / 8; i++)
       CHECK(!((u64 *)r)[i], 8);
     u8 g = d[1], cap = d[2], tier = d[3];
     CHECK(g <= JACKPOT && d[4] < 2 && tier < 3, 9);
+    int duel = g == FLIP || g == RPS || g == DICE;
+    CHECK(large == (g == JACKPOT), 10);
+    if (duel) {
+      CHECK(len == 8 && !tier && cap == 2, 44);
+      u32 units = (u32)d[6] | ((u32)d[7] << 8);
+      CHECK(units >= 250 && units <= 10000, 45);
+      r->stake = (u64)units * 1000000ULL;
+    } else {
+      CHECK(len == 6, 44);
+      r->stake = tier == 0 ? 100000000ULL : tier == 1 ? 500000000ULL : 1000000000ULL;
+    }
     if (g == JACKPOT) {
-      CHECK(cap == 16 && !tier, 10);
+      CHECK(cap == 200 && !tier && !d[4], 10);
     } else if (g == DRAW) {
       CHECK(cap == 4 || cap == 8 || cap == 16, 11);
     } else
@@ -196,17 +217,17 @@ u64 entrypoint(u8 *p) {
     r->cap = cap;
     r->side = d[4];
     r->bump = d[5];
-    r->stake = tier == 0   ? 100000000ULL
-               : tier == 1 ? 500000000ULL
-                           : 1000000000ULL;
     r->lock = g == JACKPOT ? (t / EPOCH + 1) * EPOCH : t + MATCH;
     r->end = r->lock;
     r->hands[0] = r->hands[1] = 3;
     copy_key(&r->vault, a[1].key);
   }
-  CHECK(r->tag == MAGIC && r->count <= 16 && r->cap <= 16, 13);
+  CHECK(r->tag == MAGIC && r->count <= r->cap &&
+            (large ? r->game == JACKPOT && r->cap == 200 && r->reserved[0] <= r->count
+                   : r->cap <= 16), 13);
   u8 g = r->game, m = r->count;
-  u32 all = (1U << m) - 1;
+  u32 wallets = large ? r->reserved[0] : m;
+  u32 all = large ? 0 : (1U << m) - 1;
   if (op == PRESS || op == COMMIT || op == REVEAL) {
     CHECK(n == 2 && len >= 2 && d[1] < m && a[1].signer && r->phase == ACTIVE &&
               t < r->end,
@@ -247,7 +268,7 @@ u64 entrypoint(u8 *p) {
                 orao(a[6].key) && a[6].executable && !r->bound,
             24);
       CHECK(g != RPS && g != NOTHING &&
-                (g == JACKPOT ? m >= 4 : r->phase == ACTIVE) &&
+                (g == JACKPOT ? wallets >= 4 : r->phase == ACTIVE) &&
                 t < r->end + TIMEOUT,
             25);
       // ORAO v2 requires a new request. The request address is fixed by
@@ -269,7 +290,7 @@ u64 entrypoint(u8 *p) {
       return sol_invoke_signed_c(&h->ix, a, n, &h->group, 0);
     }
     CHECK(len == 1 && n == (r->bound ? 2 : 1), 22);
-    if ((g == JACKPOT && m < 4) || (g != JACKPOT && r->phase == OPEN)) {
+    if ((g == JACKPOT && wallets < 4) || (g != JACKPOT && r->phase == OPEN)) {
       finish(r, 0);
       return 0;
     }
@@ -312,7 +333,9 @@ u64 entrypoint(u8 *p) {
     }
     u32 roll = value % range;
     r->roll = roll;
-    if (g == DICE)
+    if (large)
+      finish(r, 1U + draw->ticket_owner[roll]); // 1-based owner index, not a bit mask
+    else if (g == DICE)
       finish(r, roll / 6 == roll % 6 ? 0 : roll / 6 > roll % 6 ? 1 : 2);
     else
       finish(r, 1U << (g == FLIP ? (roll ^ r->side) : roll));
@@ -339,13 +362,29 @@ u64 entrypoint(u8 *p) {
   Key *owner = (Key *)(a[5].data + 32);
   u64 amount = r->stake;
   if (op == JOIN) {
-    CHECK(n == 7 && len == 1 && r->phase == OPEN && t < r->lock && m < r->cap &&
+    CHECK(n == 7 && len == (large ? 2 : 1) && r->phase == OPEN && t < r->lock && m < r->cap &&
               a[6].signer && same(owner, a[6].key),
           33);
-    for (u32 i = 0; i < m; i++)
-      CHECK(!same(owner, &r->player[i]), 34);
-    copy_key(&r->player[m], owner);
-    r->count = m + 1;
+    if (large) {
+      u32 qty = d[1];
+      CHECK(qty && qty <= 5 && m + qty <= 200, 46);
+      u32 i = 0;
+      while (i < wallets && !same(owner, &draw->wallets[i])) i++;
+      CHECK(i < 200 && draw->quantities[i] + qty <= 5, 47);
+      if (i == wallets) {
+        copy_key(&draw->wallets[i], owner);
+        r->reserved[0] = wallets + 1;
+      }
+      draw->quantities[i] += qty;
+      for (u32 j = 0; j < qty; j++) draw->ticket_owner[m+j] = i;
+      r->count = m + qty;
+      amount *= qty;
+    } else {
+      for (u32 i = 0; i < m; i++)
+        CHECK(!same(owner, &r->player[i]), 34);
+      copy_key(&r->player[m], owner);
+      r->count = m + 1;
+    }
     if (m + 1 == r->cap && g != JACKPOT) {
       r->phase = ACTIVE;
       r->end = t + duration(g);
@@ -353,10 +392,18 @@ u64 entrypoint(u8 *p) {
   } else {
     CHECK(n == 6 && len == 2 && r->phase >= REFUND, 35);
     u8 i = d[1];
-    if (i == 16) {
+    if (i == (large ? 255 : 16)) {
       CHECK(r->fee && !r->fee_paid && fee_owner(owner), 36);
       amount = r->fee;
       r->fee_paid = 1;
+    } else if (large) {
+      CHECK(i < wallets && !draw->claimed[i] && same(owner, &draw->wallets[i]), 37);
+      if (r->phase == PRIZE) {
+        CHECK(r->winners == i+1, 38);
+        amount = r->stake * m - r->fee;
+      } else amount *= draw->quantities[i];
+      draw->claimed[i] = 1;
+      r->paid++;
     } else {
       CHECK(i < m && same(owner, &r->player[i]) && !(r->paid & (1U << i)), 37);
       if (r->phase == PRIZE) {

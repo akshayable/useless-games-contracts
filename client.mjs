@@ -1,3 +1,12 @@
+import {
+  initBytes,
+  joinBytes,
+  readRound,
+  won,
+  paid,
+  feeIndex,
+} from "./rules.mjs";
+export { DRAW_SPACE } from "./rules.mjs";
 // Instruction builder. No RPC or private keys.
 import {
   PublicKey,
@@ -58,10 +67,14 @@ export function roundClient(programId, round) {
   return {
     authority,
     vault,
-    init: (game, cap, tier = 0, side = 0) =>
-      ix([0, game, cap, tier, side, bump], common, true),
-    join: (owner) =>
-      ix([1], [...common, key(token(owner), true), key(owner, false, true)]),
+    init: (game, cap, entry, side = 0) =>
+      ix(initBytes(game, cap, entry, side, bump), common, true),
+    join: (owner, quantity) =>
+      ix(joinBytes(quantity), [
+        ...common,
+        key(token(owner), true),
+        key(owner, false, true),
+      ]),
     press: (owner, i) => ix([2, i], [key(owner, false, true)]),
     commit: (owner, i, hash) => ix([3, i, ...hash], [key(owner, false, true)]),
     reveal: (owner, i, choice, salt) =>
@@ -83,38 +96,14 @@ export function roundClient(programId, round) {
   };
 }
 export function decode(data) {
-  const b = Buffer.from(data);
-  if (b.length !== SPACE || b.readBigUInt64LE() !== 0x3150475353454c55n)
-    throw Error("Unknown state");
-  return {
-    stake: b.readBigUInt64LE(40),
-    end: b.readBigUInt64LE(48),
-    lock: b.readBigUInt64LE(56),
-    fee: b.readBigUInt64LE(64),
-    eliminated: b.readUInt16LE(72),
-    winners: b.readUInt16LE(74),
-    paid: b.readUInt16LE(76),
-    roll: b.readUInt16LE(78),
-    game: b[80],
-    cap: b[81],
-    count: b[82],
-    side: b[83],
-    phase: b[85],
-    committed: b[88],
-    hands: [b[86], b[87]],
-    feePaid: b[89],
-    players: Array.from(
-      { length: b[82] },
-      (_, i) => new PublicKey(b.subarray(96 + i * 32, 128 + i * 32)),
-    ),
-    request: b[90] ? new PublicKey(b.subarray(672, 704)) : null,
-  };
+  return readRound(Buffer.from(data), (bytes) => new PublicKey(bytes));
 }
 // Stateless keeper planning. Re-read after submission. No winner or destination input.
 export function pending(client, state, now, fulfilled = false) {
   if (state.phase < 2) {
     if (now < state.end) return [];
-    const waiting = state.game === 6 ? state.count < 4 : state.phase === 0;
+    const waiting =
+      state.game === 6 ? state.players.length < 4 : state.phase === 0;
     if (
       waiting ||
       [0, 2].includes(state.game) ||
@@ -125,11 +114,12 @@ export function pending(client, state, now, fulfilled = false) {
     return []; // request randomness once and poll the linked account
   }
   const jobs = state.players.flatMap((pk, i) =>
-    !(state.paid & (1 << i)) && (state.phase === 2 || state.winners & (1 << i))
+    !paid(state, i) && (state.phase === 2 || won(state, i))
       ? [client.pay(i, pk)]
       : [],
   );
-  if (state.fee && !state.feePaid) jobs.push(client.pay(16, treasury));
+  if (state.fee && !state.feePaid)
+    jobs.push(client.pay(feeIndex(state), treasury));
   return jobs;
 }
 

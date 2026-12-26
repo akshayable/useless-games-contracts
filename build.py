@@ -1,4 +1,4 @@
-"""Minimal single-section, SBPF v0 test linker. Reject unsupported relocations."""
+"""Minimal single-section, SBPF v3 test linker. Reject unsupported relocations."""
 
 import struct, subprocess, pathlib, hashlib, ziglang
 from elftools.elf.elffile import ELFFile
@@ -11,7 +11,7 @@ subprocess.run(
         "cc",
         "-target",
         "bpfel-freestanding",
-        "-O2",
+        "-Os",
         "-g0",
         "-Wall",
         "-Werror",

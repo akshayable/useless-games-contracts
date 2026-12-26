@@ -32,7 +32,10 @@ export async function plan(rpc, id, payer) {
   if (state.phase >= 2 && due.length) {
     const ix = [];
     for (const job of due.slice(0, 4)) {
-      const owner = job.data[1] === 16 ? treasury : state.players[job.data[1]];
+      const owner =
+        job.data[1] === (state.multi ? 255 : 16)
+          ? treasury
+          : state.players[job.data[1]];
       ix.push(ata(payer, token(owner), owner, mint), job);
     }
     return { state, now, status: state.phase === 2 ? "refund" : "payout", ix };

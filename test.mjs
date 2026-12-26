@@ -32,6 +32,7 @@ import {
   treasury,
   token,
   SPACE,
+  DRAW_SPACE,
   decode,
   pending,
 } from "./client.mjs";
@@ -40,7 +41,18 @@ const sha = (...data) =>
 const ELF = readFileSync("arcade.so");
 const UNIT = 1000000n,
   initial = 2000n * UNIT;
-function fixture(game, cap, { count = cap, tier = 0, side = 0 } = {}) {
+function fixture(
+  game,
+  cap,
+  {
+    count = cap,
+    tier = [1, 2, 5].includes(game) ? 250 : 0,
+    side = 0,
+    raw,
+    error,
+    quantity = 1,
+  } = {},
+) {
   const sim = new LiteSVM(),
     payer = Keypair.generate(),
     round = Keypair.generate();
@@ -48,7 +60,9 @@ function fixture(game, cap, { count = cap, tier = 0, side = 0 } = {}) {
   sim.addProgram(program.toString(), ELF);
   const key = round.publicKey,
     c = roundClient(program, key);
-  const users = Array.from({ length: cap + 1 }, () => Keypair.generate());
+  const users = Array.from({ length: Math.max(count, cap) + 1 }, () =>
+    Keypair.generate(),
+  );
   const pk = users.map((k) => k.publicKey);
   const treasuryKey = new PublicKey(Buffer.alloc(32, 17));
   const authorities = Array.from({ length: 3 }, () => Keypair.generate());
@@ -125,24 +139,33 @@ function fixture(game, cap, { count = cap, tier = 0, side = 0 } = {}) {
     );
   for (const [i, k] of pk.entries())
     send([ata(k), faucet(program, k)], [users[i]]);
+  if ([1, 2, 5].includes(game) && tier > 2000)
+    for (const [i, k] of pk.entries())
+      for (let j = 1; j < Math.ceil(tier / 2000); j++)
+        send(faucet(program, k), [users[i]]);
   send(ata(treasury));
+  const init = c.init(game, game === 6 ? 200 : cap, tier, side);
+  if (raw) init.data = Buffer.from(raw(Array.from(init.data)));
   send(
     [
-      alloc(key, SPACE, program),
+      alloc(key, game === 6 ? DRAW_SPACE : SPACE, program),
       ata(c.authority),
-      c.init(game, cap, tier, side),
+      init,
     ],
     [round],
+    error,
   );
-  const join = (i, error) => send(c.join(pk[i]), [users[i]], error);
+  if (error) return;
+  const join = (i, error, qty = quantity) =>
+    send(c.join(pk[i], game === 6 ? qty : undefined), [users[i]], error);
   for (let i = 0; i < count; i++) join(i);
   const state = () => decode(sim.getAccount(key.toString()).data);
   const balance = (addr) =>
     AccountLayout.decode(sim.getAccount(addr.toString()).data).amount;
-  const bal = (i) => balance(token(i === 16 ? treasury : pk[i]));
+  const bal = (i) => balance(token(i === 255 ? treasury : pk[i]));
   const vault = () => balance(c.vault);
   const drain = () => {
-    for (let j = 0; j < 19; j++) {
+    for (let j = 0; j < 205; j++) {
       const jobs = pending(c, state(), sim.getClock().unixTimestamp);
       if (!jobs.length) return;
       send(jobs[0]);
@@ -250,7 +273,7 @@ test("jackpot under threshold refunds all 3 after four-hour boundary", () => {
   f.set(f.end);
   f.drain();
   assert.equal(f.vault(), 0n);
-  assert.equal(f.bal(16), 0n);
+  assert.equal(f.bal(255), 0n);
   for (let i = 0; i < 3; i++) assert.equal(f.bal(i), initial);
 });
 for (const [name, g, cap, count, denom, side] of [
@@ -258,7 +281,7 @@ for (const [name, g, cap, count, denom, side] of [
   ["quick draw", 3, 8, 8, 200, 0],
   ["kart rush", 4, 4, 4, 500, 0],
   ["scheduled jackpot", 6, 16, 5, 200, 0],
-  ["full jackpot", 6, 16, 16, 200, 0],
+  ["200 distinct jackpot wallets", 6, 200, 200, 200, 0],
 ]) {
   test(name + " uses an equal stake, reproducible winner and exact fee", () => {
     const f = fixture(g, cap, { count, side });
@@ -271,20 +294,21 @@ for (const [name, g, cap, count, denom, side] of [
     f.set(f.end);
     f.sample(b);
     f.sample(b, 21);
-    const gross = BigInt(count) * 100n * UNIT,
+    const price = (g === 1 ? 250n : 100n) * UNIT,
+      gross = BigInt(count) * price,
       fee = gross / BigInt(denom);
-    assert.equal(f.state().winners, 1 << win);
+    assert.equal(f.state().winners, g === 6 ? win + 1 : 1 << win);
     assert.equal(f.state().roll, roll);
     assert.ok(f.state().request);
     f.send(f.c.pay(win, f.pk[(win + 1) % count]), [], 37);
-    f.send(f.c.pay(16, f.pk[win]), [], 36);
+    f.send(f.c.pay(g === 6 ? 255 : 16, f.pk[win]), [], 36);
     f.drain();
     f.drain();
     assert.equal(f.vault(), 0n);
-    assert.equal(f.bal(16), fee);
-    assert.equal(f.bal(win), initial - 100n * UNIT + gross - fee);
+    assert.equal(f.bal(255), fee);
+    assert.equal(f.bal(win), initial - price + gross - fee);
     f.send(f.c.pay(win, f.pk[win]), [], 37);
-    f.send(f.c.pay(16, treasury), [], 36);
+    f.send(f.c.pay(g === 6 ? 255 : 16, treasury), [], 36);
   });
 }
 test("Dice Duel handles tied dice and both winners", () => {
@@ -299,7 +323,7 @@ test("Dice Duel handles tied dice and both winners", () => {
     f.sample(b);
     f.drain();
     assert.equal(f.vault(), 0n);
-    assert.equal(f.bal(16), result === 0 ? 0n : 400000n);
+    assert.equal(f.bal(255), result === 0 ? 0n : 1000000n);
     assert.equal(f.state().winners, result === 0 ? 0 : result > 0 ? 1 : 2);
   }
 });
@@ -313,7 +337,7 @@ test("a missing callback refunds, including after months offline", () => {
   f.set(f.end + 9000000n);
   f.drain();
   assert.equal(f.vault(), 0n);
-  assert.equal(f.bal(16), 0n);
+  assert.equal(f.bal(255), 0n);
   for (let i = 0; i < 4; i++) assert.equal(f.bal(i), initial);
 });
 test("room expires with no opponent, no duplicate seat or late join", () => {
@@ -330,7 +354,7 @@ test("Do Nothing has no fee when all four players wait", () => {
   f.set(f.end);
   f.drain();
   assert.equal(f.state().phase, 2);
-  assert.equal(f.bal(16), 0n);
+  assert.equal(f.bal(255), 0n);
   for (let i = 0; i < 4; i++) assert.equal(f.bal(i), initial);
 });
 test("Do Nothing splits every base unit among survivors", () => {
@@ -339,7 +363,7 @@ test("Do Nothing splits every base unit among survivors", () => {
   f.send(f.c.press(f.pk[0], 0), [f.users[0]]);
   f.set(f.end);
   f.drain();
-  assert.equal(f.bal(16), 4n * UNIT);
+  assert.equal(f.bal(255), 4n * UNIT);
   assert.equal(f.vault(), 0n);
   assert.equal(f.bal(1), 1500n * UNIT + 665333334n);
   assert.equal(f.bal(3), 1500n * UNIT + 665333333n);
@@ -359,7 +383,7 @@ for (const [a, b, w] of [
   [null, null, 0],
 ]) {
   test("RPS commit and reveal " + a + " vs " + b, () => {
-    const f = fixture(2, 2, { tier: 2 }),
+    const f = fixture(2, 2, { tier: 1000 }),
       salt = [randomBytes(32), randomBytes(32)];
     const reveals = [];
     for (const [i, move] of [a, b].entries()) {
@@ -383,7 +407,7 @@ for (const [a, b, w] of [
     f.drain();
     assert.equal(f.vault(), 0n);
     assert.equal(f.state().winners, w);
-    assert.equal(f.bal(16), w ? 4n * UNIT : 0n);
+    assert.equal(f.bal(255), w ? 4n * UNIT : 0n);
   });
 }
 
@@ -392,10 +416,10 @@ test("ORAO v2 request, local node fulfillment and on-chain payout", () => {
   f.set(f.end);
   const bytes = f.fulfill();
   const winner = Number(sha(f.key.toBuffer(), bytes).readBigUInt64LE() % 4n);
-  assert.equal(f.state().winners, 1 << winner);
+  assert.equal(f.state().winners, winner + 1);
   f.drain();
   assert.equal(f.bal(winner), initial + 298n * UNIT);
-  assert.equal(f.bal(16), 2n * UNIT);
+  assert.equal(f.bal(255), 2n * UNIT);
   assert.equal(f.vault(), 0n);
 });
 test("Pending oracle request times out without charging", () => {
@@ -404,7 +428,7 @@ test("Pending oracle request times out without charging", () => {
   f.request();
   f.set(f.end + 300n);
   f.drain();
-  assert.equal(f.bal(16), 0n);
+  assert.equal(f.bal(255), 0n);
   assert.equal(f.bal(1), initial);
   assert.equal(f.vault(), 0n);
 });
@@ -429,5 +453,104 @@ test("keeper pays winner then fee without a winner signature", async () => {
   assert.equal(await f.step(), "transferred");
   assert.equal(await f.step(), "done");
   assert.equal(f.vault(), 0n);
-  assert.equal(f.bal(16), 400000n);
+  assert.equal(f.bal(255), 1000000n);
+});
+test("Contract rejects legacy and out of range duel instructions", () => {
+  for (const n of [0, 100, 249, 10001, 65535])
+    fixture(1, 2, {
+      raw: (d) => [...d.slice(0, 6), n & 255, n >> 8],
+      error: 45,
+    });
+  fixture(2, 2, { raw: (d) => d.slice(0, 6), error: 44 });
+  fixture(5, 2, {
+    raw: (d) => [...d.slice(0, 3), 1, ...d.slice(4)],
+    error: 44,
+  });
+});
+test("Duel custom entries, 10k max and 0.2% fees", () => {
+  for (const [g, stake] of [
+    [1, 250],
+    [1, 777],
+    [1, 10000],
+    [2, 9999],
+    [5, 500],
+  ]) {
+    const f = fixture(g, 2, { tier: stake });
+    assert.equal(f.vault(), BigInt(2 * stake) * UNIT);
+    f.set(f.end);
+    if (g === 1) f.sample(randomBytes(64));
+    if (g === 5) f.set(f.end + 301n);
+    f.drain();
+    assert.equal(f.vault(), 0n);
+    assert.equal(f.bal(255), g === 1 ? BigInt(stake) * 4000n : 0n);
+  }
+});
+test("Multiple buys respect wallet limits and refund all tickets to three wallets", () => {
+  const f = fixture(6, 4, { count: 3, quantity: 2 });
+  f.join(0, 0, 3);
+  f.join(0, 47, 1);
+  f.join(1, 47, 4);
+  assert.deepEqual(f.state().quantities, [5, 2, 2]);
+  assert.deepEqual(f.state().tickets, [0, 0, 1, 1, 2, 2, 0, 0, 0]);
+  assert.equal(f.vault(), 900n * UNIT);
+  f.set(f.end);
+  f.drain();
+  assert.equal(f.vault(), 0n);
+  assert.equal(f.bal(255), 0n);
+  for (let i = 0; i < 3; i++) assert.equal(f.bal(i), initial);
+  f.send(f.c.pay(0, f.pk[0]), [], 37);
+});
+test("No oversell at 199, owner 16 receives prize independently of fee slot", () => {
+  const f = fixture(6, 41, { count: 39, quantity: 5 });
+  f.join(39, 0, 4);
+  f.join(40, 46, 2);
+  f.join(39, 0, 1);
+  f.join(40, 33, 1);
+  assert.equal(f.state().count, 200);
+  assert.equal(f.vault(), 20000n * UNIT);
+  f.set(f.end);
+  let b;
+  do {
+    b = randomBytes(64);
+  } while (sha(f.key.toBuffer(), b).readBigUInt64LE() % 200n !== 84n);
+  f.sample(b);
+  assert.equal(f.state().winners, 17);
+  f.drain();
+  assert.equal(f.bal(16), 21400n * UNIT);
+  assert.equal(f.bal(255), 100n * UNIT);
+  assert.equal(f.vault(), 0n);
+});
+test("200-wallet timeout refunds every owner once", () => {
+  const f = fixture(6, 200);
+  f.set(f.end + 301n);
+  f.drain();
+  assert.equal(f.state().paid, 200);
+  assert.equal(f.bal(199), initial);
+  assert.equal(f.bal(255), 0n);
+  assert.equal(f.vault(), 0n);
+});
+test("Interleaved top-ups retain numbers and credited wallet through a real oracle fulfillment", () => {
+  const f = fixture(6, 4, { count: 4 });
+  f.join(0, 0, 4);
+  f.join(2, 0, 3);
+  const tickets = [0, 1, 2, 3, 0, 0, 0, 0, 2, 2, 2];
+  assert.deepEqual(f.state().tickets, tickets);
+  f.set(f.end);
+  const bytes = f.fulfill();
+  const ticket = Number(sha(f.key.toBuffer(), bytes).readBigUInt64LE() % 11n);
+  assert.equal(f.state().roll, ticket);
+  assert.equal(f.state().winners, tickets[ticket] + 1);
+  f.drain();
+  assert.equal(f.bal(255), 5500000n);
+  assert.equal(f.vault(), 0n);
+});
+test("Quantity cannot be zero or six, even when bypassing client checks", () => {
+  const f = fixture(6, 2, { count: 1 });
+  for (const n of [0, 6, 255]) {
+    const ix = f.c.join(f.pk[1], 1);
+    ix.data[1] = n;
+    f.send(ix, [f.users[1]], 46);
+  }
+  f.join(1, 0, 5);
+  assert.equal(f.state().count, 6);
 });
