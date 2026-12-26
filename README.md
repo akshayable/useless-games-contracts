@@ -1,10 +1,12 @@
 # Useless Games contracts
 
-**Local prototype • MIT • No public deployment • No real deposits**
+**Solana devnet • MIT • Test tokens only • Unaudited**
 
-This repository contains a Solana escrow program, a JavaScript instruction builder, a settlement worker and LiteSVM integration tests. The code accepts only a synthetic six-decimal mint and pays a public test beneficiary. The test addresses are disposable. Do not send assets to them.
+This repository contains a Solana escrow program, a JavaScript instruction builder, a settlement worker and LiteSVM integration tests. The code accepts only a synthetic six-decimal mint and pays a public test beneficiary. Use the devnet dispenser to obtain 2,000 valueless TEST per claim. Do not send real assets.
 
-The website is separate and still runs practice games. No live game, treasury, production signer, program ID or audit is implied by this repository.
+[Inspect the devnet program](https://explorer.solana.com/address/DsZMXV4NeFBnC9xwk8AhkdPX1cvfnbJptkY5dAZU29HC?cluster=devnet) · [Deployment transaction](https://explorer.solana.com/tx/3w6uPXqEy4YPiwQTp4cjxZkgjMYUwoo6ef6XaV7YHdM4z6DJXEQVCyr8J6yCe1mom5eQ9RxVo6iiYHpGxRiaTyz2?cluster=devnet)
+
+The private web client offers devnet and practice modes. The program can be upgraded. Anyone can use the client instructions independently. All addresses can be inspected on the public test network. The fee owner is recovered from the designated devnet token account at build time. The client has no access to a treasury key.
 
 ## What players can check
 
@@ -18,7 +20,7 @@ The website is separate and still runs practice games. No live game, treasury, p
 
 | Mode | Seats | Duration once full | Result | Fee |
 |---|---:|---|---|---:|
-| Scheduled Jackpot | 4–16 | Next even UTC hour, even if already full | One random ticket | 0.5% |
+| Scheduled Jackpot | 4–16 | Every four hours from midnight UTC, even if already full | One random ticket | 0.5% |
 | Lucky Draw | 4, 8 or 16 | 10 s | One random ticket | 0.5% |
 | Coin Flip | 2 | 5 s | Host selects a side at setup | 0.2% |
 | Rock Paper Scissors | 2 | 15 s commit + 15 s reveal | A missing reveal loses to a valid one | 0.2% |
@@ -43,21 +45,23 @@ python3 -m venv .venv
 . .venv/bin/activate
 python -m pip install -r requirements.txt
 npm ci --ignore-scripts
+node configure.mjs
 python build.py
 sha256sum -c SHA256SUMS
+node verify.mjs
 node fetch-oracle.mjs
 npm test
 python quote.py
 ```
 
-The compiler is Zig's bundled Clang targeting BPF. The small test linker in build.py emits SBPF v0 and preserves syscall relocations. The compiled test ELF is 14,672 bytes. SHA256SUMS identifies the build tested here, not a deployed program. The read-only fetch checks the pinned external program hash before loading it. A future ORAO upgrade can make the fetch stop. Review any version change before updating the pin. The external program is not redistributed here. Tests run offline once dependencies are present.
+The compiler is Zig's bundled Clang targeting BPF. The small test linker in build.py emits a 16,976-byte SBPF v3 ELF with static syscall references. verify.mjs checks the entire built ELF against the deployed program data on devnet. The read-only fetch checks the pinned external program hash before loading it. A future ORAO upgrade can make the fetch stop. Review any version change before updating the pin. The external program is not redistributed here. Tests run offline once dependencies are present.
 
 The 21 tests in [test.mjs](test.mjs) include a real ORAO program invocation with local test authorities signing in LiteSVM. Selected tests also supply controlled account fixtures to exercise exact dice and payout outcomes. These tests do not contact live oracle nodes or submit to a public cluster.
 
-## Before any public deployment
+## Before any mainnet deployment
 
 - Independent review is needed for the C account parser and linker, authority and account checks, oracle integration, economic incentives, cancellation, payout ordering and operational risks. Test against the production validator toolchain and devnet. Check that a verified build matches the final deployed bytes and publish the program ID, upgrade authority, vault, mint and fee beneficiary.
 - The current 16-seat cap, separate RPS reveal period and fixed stakes are prototype choices. Any signer can create a new round. Add a canonical round registry with one official jackpot per interval and a scheduler before public use. There is no round or vault rent reclamation yet. Direct token transfers to the vault outside the join instruction do not create seats or refund rights.
-- Connect a wallet client, manage RPS secret recovery, run durable keepers and validate the complete deposit, payout, refund and reconciliation flow. Delivering funds currently requires a valid recipient token account. Use a separately controlled treasury and multisignature upgrade authority. No production credentials belong in Git.
+- Review the wallet client, manage RPS secret recovery, run durable keepers and validate the complete deposit, payout, refund and reconciliation flow. Delivering funds currently requires a valid recipient token account. Use a separately controlled treasury and multisignature upgrade authority. No production credentials belong in Git.
 - The program cannot guarantee continuous network availability, fair oracle behavior or protection from colluding wallets. Publishing the code alone does not prove the hosted games run it.
 - quote.py calls getMinimumBalanceForRentExemption for loader-v3 program, program data, temporary upload buffer, round and token account sizes. The optional argument is a replacement binary size in bytes. The separate upload reserve is conservative and is not a permanent charge. Requote the final binary. Budget for ongoing validator fees, account creation, oracle requests, keeper operation and independent review separately.

@@ -1,5 +1,5 @@
 // SPDX-License-Identifier: MIT
-// Local LiteSVM prototype. Only accepts a synthetic fixture mint.
+// Devnet test program. Only accepts a synthetic six-decimal mint.
 // All payouts are pullable by anyone, exclusively to the recorded owner.
 typedef unsigned char u8;
 typedef unsigned short u16;
@@ -45,9 +45,9 @@ extern u64 sol_sha256(Slice *, u64, Key *);
 #define SPACE 704
 #define TIMEOUT 300
 #define MATCH 90
-#define EPOCH 7200
+#define EPOCH 14400
 enum { NOTHING, FLIP, RPS, DRAW, KART, DICE, JACKPOT };
-enum { INIT, JOIN, PRESS, COMMIT, REVEAL, REQUEST, FINALIZE, PAY };
+enum { INIT, JOIN, PRESS, COMMIT, REVEAL, REQUEST, FINALIZE, PAY, FAUCET };
 enum { OPEN, ACTIVE, REFUND, PRIZE };
 typedef struct {
   u64 tag;
@@ -74,12 +74,13 @@ INLINE int token(const Key *k) {
          k->c == 0x91375b5fed85b41cULL && k->d == 0xa900ff7e85f58c3aULL;
 }
 INLINE int mock_mint(const Key *k) {
-  return k->a == 0x33457a2c337ebe66ULL && k->b == 0x55b07d7f0a9dbd32ULL &&
-         k->c == 0x6da6ad061aefc5f5ULL && k->d == 0x3a470c81b69fb398ULL;
+  return k->a == 0xff2759560925f27dULL && k->b == 0xa8d6868f2e75a6feULL &&
+         k->c == 0x454f5ae0b6a47bf2ULL && k->d == 0xa31f4449a0f71ee9ULL;
 }
-INLINE int mock_treasury(const Key *k) {
-  return k->a == 0x154092b4d93a510bULL && k->b == 0xd3449007ed0209caULL &&
-         k->c == 0x94066f30c2be5dacULL && k->d == 0x2d9fe3b68eda108cULL;
+#include "fee.h"
+INLINE int fee_owner(const Key *k) {
+  return k->a == FEE_0 && k->b == FEE_1 &&
+         k->c == FEE_2 && k->d == FEE_3;
 }
 INLINE int orao(const Key *k) {
   return k->a == 0xd1b491fa1ab14707ULL && k->b == 0xdac1ba0e7bf222f9ULL &&
@@ -150,6 +151,29 @@ u64 entrypoint(u8 *p) {
   CHECK(len > 0 && len <= 35, 3);
   u8 *d = p + 8, op = d[0];
   Key *pid = (Key *)(d + len);
+  // No value. This instruction can only mint the dedicated devnet token.
+  if (op == FAUCET) {
+    CHECK(n == 5 && len == 2 && a[4].signer && a[0].writable &&
+              mock_mint(a[0].key) && token(a[0].owner) && token(a[3].key) &&
+              a[3].executable && spl_account(a + 1, a[0].key) &&
+              same((Key *)(a[1].data + 32), a[4].key),
+          41);
+    h->seeds[0] = (Slice){a->key, 32};
+    h->seeds[1] = (Slice){d + 1, 1};
+    CHECK(!sol_create_program_address(h->seeds, 2, pid, &h->pda) &&
+              same(a[2].key, &h->pda),
+          42);
+    h->group = (Slice){h->seeds, 2};
+    h->data[0] = 14; // SPL MintToChecked, 2000 test tokens
+    for (u32 j = 0; j < 8; j++)
+      h->data[1 + j] = 2000000000ULL >> (j * 8);
+    h->data[9] = 6;
+    h->meta[0] = (Meta){a->key, 1, 0};
+    h->meta[1] = (Meta){a[1].key, 1, 0};
+    h->meta[2] = (Meta){a[2].key, 0, 1};
+    h->ix = (Ix){a[3].key, h->meta, 3, h->data, 10};
+    return sol_invoke_signed_c(&h->ix, a, n, &h->group, 1);
+  }
   CHECK(a->writable && a->len == SPACE && same(a->owner, pid), 4);
   Round *r = (Round *)a->data;
   CHECK(!sol_get_clock_sysvar(h->clock), 5);
@@ -330,7 +354,7 @@ u64 entrypoint(u8 *p) {
     CHECK(n == 6 && len == 2 && r->phase >= REFUND, 35);
     u8 i = d[1];
     if (i == 16) {
-      CHECK(r->fee && !r->fee_paid && mock_treasury(owner), 36);
+      CHECK(r->fee && !r->fee_paid && fee_owner(owner), 36);
       amount = r->fee;
       r->fee_paid = 1;
     } else {

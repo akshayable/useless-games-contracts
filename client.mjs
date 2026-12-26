@@ -8,12 +8,15 @@ import {
   TOKEN_PROGRAM_ID,
   getAssociatedTokenAddressSync,
 } from "@solana/spl-token";
+import { Buffer } from "buffer";
+export const program = new PublicKey(
+  "DsZMXV4NeFBnC9xwk8AhkdPX1cvfnbJptkY5dAZU29HC",
+);
 export const mint = new PublicKey(
-  "7v54NWdBtkjuAFJrLGsS2SXnuk8nKam81mZJeeYxVFi9",
+  "9Ue7jtTGnXifdmQyTfFyAaY37uNyAks69UBYwcoY9JVx",
 );
-export const treasury = new PublicKey(
-  "mBKqcnGotbsSb5vNrdyhzZ5EhqZdids9QYiTRckvi7v",
-);
+import feeRecipient from "./fee.mjs";
+export const treasury = new PublicKey(feeRecipient);
 export const oracle = new PublicKey(
   "VRFzZoJdhFWL8rkvu87LpKM3RbcVezpMEc6X5GVDr7y",
 );
@@ -97,6 +100,8 @@ export function decode(data) {
     count: b[82],
     side: b[83],
     phase: b[85],
+    committed: b[88],
+    hands: [b[86], b[87]],
     feePaid: b[89],
     players: Array.from(
       { length: b[82] },
@@ -126,4 +131,22 @@ export function pending(client, state, now, fulfilled = false) {
   );
   if (state.fee && !state.feePaid) jobs.push(client.pay(16, treasury));
   return jobs;
+}
+
+export function faucet(programId, owner) {
+  const [authority, bump] = PublicKey.findProgramAddressSync(
+    [mint.toBuffer()],
+    programId,
+  );
+  return new TransactionInstruction({
+    programId,
+    keys: [
+      key(mint, true),
+      key(token(owner), true),
+      key(authority),
+      key(TOKEN_PROGRAM_ID),
+      key(owner, false, true),
+    ],
+    data: Buffer.from([8, bump]),
+  });
 }

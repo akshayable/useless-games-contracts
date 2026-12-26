@@ -24,6 +24,7 @@ import {
 } from "@solana/spl-token";
 import {
   roundClient,
+  faucet,
   oracle,
   config,
   requestAddress,
@@ -76,7 +77,7 @@ function fixture(game, cap, { count = cap, tier = 0, side = 0 } = {}) {
     clock.unixTimestamp = BigInt(time);
     sim.setClock(clock);
   };
-  set(12345);
+  set(5000);
   sim.airdrop(payer.publicKey.toString(), 10000000000n);
   function send(ix, signers = [], error = 0) {
     sim.expireBlockhash();
@@ -106,13 +107,15 @@ function fixture(game, cap, { count = cap, tier = 0, side = 0 } = {}) {
       programId,
       lamports: Number(sim.minimumBalanceForRentExemption(BigInt(space))),
     });
-  send(
-    [
-      alloc(mint, MINT_SIZE, TOKEN_PROGRAM_ID),
-      createInitializeMintInstruction(mint, 6, payer.publicKey, null),
-    ],
-    [Keypair.fromSeed(Buffer.alloc(32, 11))],
-  );
+  sim.setAccount({
+    address: mint.toString(),
+    lamports: 2000000n,
+    programAddress: TOKEN_PROGRAM_ID.toString(),
+    executable: false,
+    data: Buffer.alloc(MINT_SIZE),
+  });
+  const auth = PublicKey.findProgramAddressSync([mint.toBuffer()], program)[0];
+  send(createInitializeMintInstruction(mint, 6, auth, null));
   const ata = (owner) =>
     createAssociatedTokenAccountInstruction(
       payer.publicKey,
@@ -120,17 +123,8 @@ function fixture(game, cap, { count = cap, tier = 0, side = 0 } = {}) {
       owner,
       mint,
     );
-  for (const k of pk)
-    send([
-      ata(k),
-      createMintToCheckedInstruction(
-        mint,
-        token(k),
-        payer.publicKey,
-        initial,
-        6,
-      ),
-    ]);
+  for (const [i, k] of pk.entries())
+    send([ata(k), faucet(program, k)], [users[i]]);
   send(ata(treasury));
   send(
     [
@@ -249,7 +243,7 @@ function fixture(game, cap, { count = cap, tier = 0, side = 0 } = {}) {
     step,
   };
 }
-test("jackpot under threshold refunds all 3 after two-hour boundary", () => {
+test("jackpot under threshold refunds all 3 after four-hour boundary", () => {
   const f = fixture(6, 16, { count: 3 });
   assert.equal(f.end, 14400n);
   assert.equal(f.vault(), 300n * UNIT);
