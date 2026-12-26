@@ -1,0 +1,10 @@
+node_modules/
+.venv/
+__pycache__/
+*.so
+*.bin
+*.o
+.env*
+*.pem
+*.key
+*keypair*.json

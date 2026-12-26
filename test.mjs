@@ -1,0 +1,439 @@
+import { tick } from "./keeper.mjs";
+import { test } from "node:test";
+import assert from "node:assert/strict";
+import { readFileSync } from "node:fs";
+import { createHash, randomBytes } from "node:crypto";
+import { getTransactionDecoder } from "@solana/kit";
+import { LiteSVM, FailedTransactionMetadata } from "litesvm";
+import {
+  TransactionInstruction,
+  SYSVAR_INSTRUCTIONS_PUBKEY,
+  Ed25519Program,
+  PublicKey,
+  Keypair,
+  Transaction,
+  SystemProgram,
+} from "@solana/web3.js";
+import {
+  TOKEN_PROGRAM_ID,
+  MINT_SIZE,
+  createInitializeMintInstruction,
+  createAssociatedTokenAccountInstruction,
+  createMintToCheckedInstruction,
+  AccountLayout,
+} from "@solana/spl-token";
+import {
+  roundClient,
+  oracle,
+  config,
+  requestAddress,
+  mint,
+  treasury,
+  token,
+  SPACE,
+  decode,
+  pending,
+} from "./client.mjs";
+const sha = (...data) =>
+  createHash("sha256").update(Buffer.concat(data)).digest();
+const ELF = readFileSync("arcade.so");
+const UNIT = 1000000n,
+  initial = 2000n * UNIT;
+function fixture(game, cap, { count = cap, tier = 0, side = 0 } = {}) {
+  const sim = new LiteSVM(),
+    payer = Keypair.generate(),
+    round = Keypair.generate();
+  const program = Keypair.generate().publicKey;
+  sim.addProgram(program.toString(), ELF);
+  const key = round.publicKey,
+    c = roundClient(program, key);
+  const users = Array.from({ length: cap + 1 }, () => Keypair.generate());
+  const pk = users.map((k) => k.publicKey);
+  const treasuryKey = new PublicKey(Buffer.alloc(32, 17));
+  const authorities = Array.from({ length: 3 }, () => Keypair.generate());
+  if (![0, 2].includes(game)) {
+    sim.addProgram(oracle.toString(), readFileSync("orao.so"));
+    const network = Buffer.alloc(472);
+    network.set([212, 237, 148, 56, 97, 245, 51, 169]);
+    payer.publicKey.toBuffer().copy(network, 8);
+    treasuryKey.toBuffer().copy(network, 40);
+    network.writeBigUInt64LE(500000n, 72);
+    network.writeUInt32LE(3, 80);
+    authorities.forEach((v, i) =>
+      v.publicKey.toBuffer().copy(network, 84 + i * 32),
+    );
+    sim.setAccount({
+      address: config.toString(),
+      lamports: 9000000n,
+      programAddress: oracle.toString(),
+      executable: false,
+      data: network,
+    });
+    sim.airdrop(treasuryKey.toString(), 10000000n);
+  }
+  const set = (time) => {
+    let clock = sim.getClock();
+    clock.unixTimestamp = BigInt(time);
+    sim.setClock(clock);
+  };
+  set(12345);
+  sim.airdrop(payer.publicKey.toString(), 10000000000n);
+  function send(ix, signers = [], error = 0) {
+    sim.expireBlockhash();
+    const tx = new Transaction({
+      feePayer: payer.publicKey,
+      recentBlockhash: sim.latestBlockhash(),
+    }).add(...[ix].flat());
+    tx.sign(payer, ...signers);
+    const res = sim.sendTransaction(
+      getTransactionDecoder().decode(tx.serialize()),
+    );
+    const log = (res instanceof FailedTransactionMetadata ? res.meta() : res)
+      .logs()
+      .join("\n");
+    assert.equal(res instanceof FailedTransactionMetadata, Boolean(error), log);
+    if (error)
+      assert.ok(
+        log.includes("custom program error: 0x" + error.toString(16)),
+        log,
+      );
+  }
+  const alloc = (pubkey, space, programId) =>
+    SystemProgram.createAccount({
+      fromPubkey: payer.publicKey,
+      newAccountPubkey: pubkey,
+      space,
+      programId,
+      lamports: Number(sim.minimumBalanceForRentExemption(BigInt(space))),
+    });
+  send(
+    [
+      alloc(mint, MINT_SIZE, TOKEN_PROGRAM_ID),
+      createInitializeMintInstruction(mint, 6, payer.publicKey, null),
+    ],
+    [Keypair.fromSeed(Buffer.alloc(32, 11))],
+  );
+  const ata = (owner) =>
+    createAssociatedTokenAccountInstruction(
+      payer.publicKey,
+      token(owner),
+      owner,
+      mint,
+    );
+  for (const k of pk)
+    send([
+      ata(k),
+      createMintToCheckedInstruction(
+        mint,
+        token(k),
+        payer.publicKey,
+        initial,
+        6,
+      ),
+    ]);
+  send(ata(treasury));
+  send(
+    [
+      alloc(key, SPACE, program),
+      ata(c.authority),
+      c.init(game, cap, tier, side),
+    ],
+    [round],
+  );
+  const join = (i, error) => send(c.join(pk[i]), [users[i]], error);
+  for (let i = 0; i < count; i++) join(i);
+  const state = () => decode(sim.getAccount(key.toString()).data);
+  const balance = (addr) =>
+    AccountLayout.decode(sim.getAccount(addr.toString()).data).amount;
+  const bal = (i) => balance(token(i === 16 ? treasury : pk[i]));
+  const vault = () => balance(c.vault);
+  const drain = () => {
+    for (let j = 0; j < 19; j++) {
+      const jobs = pending(c, state(), sim.getClock().unixTimestamp);
+      if (!jobs.length) return;
+      send(jobs[0]);
+    }
+    throw Error("Keeper did not converge");
+  };
+  const end = state().end;
+  const request = (err) => {
+    const seed = randomBytes(32);
+    send(c.request(seed, payer.publicKey, treasuryKey), [], err);
+    return requestAddress(seed);
+  };
+  // Local oracle nodes sign a fresh request in LiteSVM, using the published v2 ABI.
+  const step = () =>
+    tick({
+      client: c,
+      payer: payer.publicKey,
+      oracleTreasury: treasuryKey,
+      seed: () => randomBytes(32),
+      read: () => ({
+        state: state(),
+        now: sim.getClock().unixTimestamp,
+        fulfilled: state().request
+          ? sim.getAccount(state().request.toString()).data[8] === 1
+          : false,
+      }),
+      submit: send,
+    });
+  const fulfill = () => {
+    const seed = randomBytes(32),
+      addr = requestAddress(seed);
+    send(c.request(seed, payer.publicKey, treasuryKey));
+    request(24);
+    send(c.finalize(addr), [], 23);
+    send(c.finalize(pk[0]), [], 39);
+    for (const node of authorities) {
+      const verify = Ed25519Program.createInstructionWithPrivateKey({
+        privateKey: node.secretKey,
+        message: seed,
+      });
+      const keys = [
+        payer.publicKey,
+        SYSVAR_INSTRUCTIONS_PUBKEY,
+        config,
+        addr,
+        payer.publicKey,
+        SystemProgram.programId,
+      ].map((pubkey, i) => ({
+        pubkey,
+        isWritable: i !== 1 && i !== 5,
+        isSigner: i === 0,
+      }));
+      send([
+        verify,
+        new TransactionInstruction({
+          programId: oracle,
+          keys,
+          data: Buffer.from([164, 227, 237, 84, 112, 111, 147, 196]),
+        }),
+      ]);
+      if (sim.getAccount(addr.toString()).data[8] === 1) break;
+    }
+    const result = sim.getAccount(addr.toString()).data;
+    assert.equal(result[8], 1);
+    send(c.finalize(addr));
+    return result.subarray(73, 137);
+  };
+  // Controlled fulfilled-account fixtures exercise specific tie and split branches.
+  const sample = (b = randomBytes(64), err) => {
+    const addr = request(err);
+    if (err) return;
+    const acc = sim.getAccount(addr.toString());
+    assert.ok(acc.programAddress === oracle.toString());
+    assert.equal(acc.data[8], 0);
+    send(c.finalize(addr), [], 23);
+    const data = Buffer.from(acc.data.subarray(0, 137));
+    data[8] = 1;
+    b.copy(data, 73);
+    sim.setAccount({ ...acc, data });
+    send(c.finalize(addr));
+  };
+  return {
+    set,
+    join,
+    send,
+    state,
+    bal,
+    vault,
+    drain,
+    users,
+    pk,
+    c,
+    key,
+    end,
+    sample,
+    request,
+    fulfill,
+    step,
+  };
+}
+test("jackpot under threshold refunds all 3 after two-hour boundary", () => {
+  const f = fixture(6, 16, { count: 3 });
+  assert.equal(f.end, 14400n);
+  assert.equal(f.vault(), 300n * UNIT);
+  f.set(f.end);
+  f.drain();
+  assert.equal(f.vault(), 0n);
+  assert.equal(f.bal(16), 0n);
+  for (let i = 0; i < 3; i++) assert.equal(f.bal(i), initial);
+});
+for (const [name, g, cap, count, denom, side] of [
+  ["coin flip", 1, 2, 2, 500, 1],
+  ["quick draw", 3, 8, 8, 200, 0],
+  ["kart rush", 4, 4, 4, 500, 0],
+  ["scheduled jackpot", 6, 16, 5, 200, 0],
+  ["full jackpot", 6, 16, 16, 200, 0],
+]) {
+  test(name + " uses an equal stake, reproducible winner and exact fee", () => {
+    const f = fixture(g, cap, { count, side });
+    const b = randomBytes(64);
+    const roll = Number(
+      sha(f.key.toBuffer(), b).readBigUInt64LE() % BigInt(count),
+    );
+    const win = roll ^ side;
+    f.sample(b, 21);
+    f.set(f.end);
+    f.sample(b);
+    f.sample(b, 21);
+    const gross = BigInt(count) * 100n * UNIT,
+      fee = gross / BigInt(denom);
+    assert.equal(f.state().winners, 1 << win);
+    assert.equal(f.state().roll, roll);
+    assert.ok(f.state().request);
+    f.send(f.c.pay(win, f.pk[(win + 1) % count]), [], 37);
+    f.send(f.c.pay(16, f.pk[win]), [], 36);
+    f.drain();
+    f.drain();
+    assert.equal(f.vault(), 0n);
+    assert.equal(f.bal(16), fee);
+    assert.equal(f.bal(win), initial - 100n * UNIT + gross - fee);
+    f.send(f.c.pay(win, f.pk[win]), [], 37);
+    f.send(f.c.pay(16, treasury), [], 36);
+  });
+}
+test("Dice Duel handles tied dice and both winners", () => {
+  for (const result of [-1, 0, 1]) {
+    const f = fixture(5, 2);
+    f.set(f.end);
+    let b, v;
+    do {
+      b = randomBytes(64);
+      v = Number(sha(f.key.toBuffer(), b).readBigUInt64LE() % 36n);
+    } while (Math.sign(Math.floor(v / 6) - (v % 6)) !== result);
+    f.sample(b);
+    f.drain();
+    assert.equal(f.vault(), 0n);
+    assert.equal(f.bal(16), result === 0 ? 0n : 400000n);
+    assert.equal(f.state().winners, result === 0 ? 0 : result > 0 ? 1 : 2);
+  }
+});
+test("a missing callback refunds, including after months offline", () => {
+  const f = fixture(6, 16, { count: 4 });
+  f.set(f.end);
+  f.send(f.c.finalize(), [], 23);
+  f.send(f.c.finalize(f.pk[0]), [], 22);
+  f.set(f.end + 300n);
+  f.sample(randomBytes(32), 25);
+  f.set(f.end + 9000000n);
+  f.drain();
+  assert.equal(f.vault(), 0n);
+  assert.equal(f.bal(16), 0n);
+  for (let i = 0; i < 4; i++) assert.equal(f.bal(i), initial);
+});
+test("room expires with no opponent, no duplicate seat or late join", () => {
+  const f = fixture(1, 2, { count: 1 });
+  f.join(0, 34);
+  f.set(f.end);
+  f.join(1, 33);
+  f.drain();
+  assert.equal(f.bal(0), initial);
+  assert.equal(f.vault(), 0n);
+});
+test("Do Nothing has no fee when all four players wait", () => {
+  const f = fixture(0, 4);
+  f.set(f.end);
+  f.drain();
+  assert.equal(f.state().phase, 2);
+  assert.equal(f.bal(16), 0n);
+  for (let i = 0; i < 4; i++) assert.equal(f.bal(i), initial);
+});
+test("Do Nothing splits every base unit among survivors", () => {
+  const f = fixture(0, 4, { tier: 1 });
+  f.send(f.c.press(f.pk[1], 0), [f.users[1]], 15);
+  f.send(f.c.press(f.pk[0], 0), [f.users[0]]);
+  f.set(f.end);
+  f.drain();
+  assert.equal(f.bal(16), 4n * UNIT);
+  assert.equal(f.vault(), 0n);
+  assert.equal(f.bal(1), 1500n * UNIT + 665333334n);
+  assert.equal(f.bal(3), 1500n * UNIT + 665333333n);
+});
+test("Do Nothing ends immediately with the final survivor", () => {
+  const f = fixture(0, 4);
+  for (let i = 0; i < 3; i++) f.send(f.c.press(f.pk[i], i), [f.users[i]]);
+  f.drain();
+  assert.equal(f.vault(), 0n);
+  assert.equal(f.state().winners, 8);
+});
+for (const [a, b, w] of [
+  [0, 2, 1],
+  [1, 2, 2],
+  [1, 1, 0],
+  [0, null, 1],
+  [null, null, 0],
+]) {
+  test("RPS commit and reveal " + a + " vs " + b, () => {
+    const f = fixture(2, 2, { tier: 2 }),
+      salt = [randomBytes(32), randomBytes(32)];
+    const reveals = [];
+    for (const [i, move] of [a, b].entries()) {
+      if (move === null) continue;
+      const digest = sha(
+        f.key.toBuffer(),
+        f.pk[i].toBuffer(),
+        Buffer.of(move),
+        salt[i],
+      );
+      f.send(f.c.commit(f.pk[i], i, digest), [f.users[i]]);
+      const reveal = f.c.reveal(f.pk[i], i, move, salt[i]);
+      f.send(reveal, [f.users[i]], 19);
+      reveals.push([reveal, [f.users[i]]]);
+    }
+    f.set(f.end - 15n);
+    if (a !== null)
+      f.send(f.c.reveal(f.pk[0], 0, a, randomBytes(32)), [f.users[0]], 20);
+    for (const args of reveals) f.send(...args);
+    f.set(f.end);
+    f.drain();
+    assert.equal(f.vault(), 0n);
+    assert.equal(f.state().winners, w);
+    assert.equal(f.bal(16), w ? 4n * UNIT : 0n);
+  });
+}
+
+test("ORAO v2 request, local node fulfillment and on-chain payout", () => {
+  const f = fixture(6, 16, { count: 4 });
+  f.set(f.end);
+  const bytes = f.fulfill();
+  const winner = Number(sha(f.key.toBuffer(), bytes).readBigUInt64LE() % 4n);
+  assert.equal(f.state().winners, 1 << winner);
+  f.drain();
+  assert.equal(f.bal(winner), initial + 298n * UNIT);
+  assert.equal(f.bal(16), 2n * UNIT);
+  assert.equal(f.vault(), 0n);
+});
+test("Pending oracle request times out without charging", () => {
+  const f = fixture(1, 2);
+  f.set(f.end);
+  f.request();
+  f.set(f.end + 300n);
+  f.drain();
+  assert.equal(f.bal(16), 0n);
+  assert.equal(f.bal(1), initial);
+  assert.equal(f.vault(), 0n);
+});
+
+test("restartable keeper requests once, waits, and recovers a failed draw", async () => {
+  const f = fixture(3, 4);
+  assert.equal(await f.step(), "waiting");
+  f.set(f.end);
+  assert.equal(await f.step(), "requested");
+  assert.equal(await f.step(), "waiting");
+  f.set(f.end + 300n);
+  assert.equal(await f.step(), "finalized");
+  for (let i = 0; i < 4; i++) assert.equal(await f.step(), "transferred");
+  assert.equal(await f.step(), "done");
+  assert.equal(f.vault(), 0n);
+});
+test("keeper pays winner then fee without a winner signature", async () => {
+  const f = fixture(1, 2);
+  f.set(f.end);
+  f.fulfill();
+  assert.equal(await f.step(), "transferred");
+  assert.equal(await f.step(), "transferred");
+  assert.equal(await f.step(), "done");
+  assert.equal(f.vault(), 0n);
+  assert.equal(f.bal(16), 400000n);
+});

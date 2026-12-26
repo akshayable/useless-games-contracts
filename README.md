@@ -1,0 +1,63 @@
+# Useless Games contracts
+
+**Local prototype • MIT • No public deployment • No real deposits**
+
+This repository contains a Solana escrow program, a JavaScript instruction builder, a settlement worker and LiteSVM integration tests. The code accepts only a synthetic six-decimal mint and pays a public test beneficiary. The test addresses are disposable. Do not send assets to them.
+
+The website is separate and still runs practice games. No live game, treasury, production signer, program ID or audit is implied by this repository.
+
+## What players can check
+
+- The program in [program.c](program.c) records each signer once per round, transfers the same stake from each wallet and uses a program-derived authority to pay from the vault. The treasury has no vault key. Every join requires the player's signature.
+- Each participant has one seat per wallet. This cannot establish one seat per person.
+- Anyone can submit a payout for an eligible wallet. The program checks the receiving SPL account owner and mint. The payer cannot pick a different winning seat. Successful claims are recorded. There is no discretionary withdrawal from an active match.
+- Fees apply to the gross pot once, rounded down in token base units. A 400-token jackpot pays 398 tokens to the winner and 2 to the treasury. A 200-token duel pays 199.6 and 0.4. Ties, incomplete rooms and oracle timeouts return the full stake with zero platform fee. Network expenses are separate.
+- [client.mjs](client.mjs) builds instructions and decodes round state. [keeper.mjs](keeper.mjs) plans one permissionless step at a time. A live operator would need to schedule, fund, monitor and retry submissions. No process runs in this repository when the simulator stops.
+
+## Games
+
+| Mode | Seats | Duration once full | Result | Fee |
+|---|---:|---|---|---:|
+| Scheduled Jackpot | 4–16 | Next even UTC hour, even if already full | One random ticket | 0.5% |
+| Lucky Draw | 4, 8 or 16 | 10 s | One random ticket | 0.5% |
+| Coin Flip | 2 | 5 s | Host selects a side at setup | 0.2% |
+| Rock Paper Scissors | 2 | 15 s commit + 15 s reveal | A missing reveal loses to a valid one | 0.2% |
+| Do Nothing | 4 | Up to 60 s | A press eliminates its signer. Survivors split the pot | 0.2% |
+| Kart Rush | 4 | 12 s | One random lane | 0.2% |
+| Dice Duel | 2 | 6 s | One of 36 ordered dice pairs | 0.2% |
+
+The jackpot uses a fixed 100-token entry. Other games have tiers of 100, 500 and 1,000 test tokens and a 90-second fill deadline. No press in Do Nothing, equal RPS hands, two missing reveals or equal dice cause a refund. A sole survivor wins immediately. Any indivisible remainder goes to the earliest surviving seats. RPS uses SHA-256 over the concatenation of round public key, wallet public key, one move byte and 32 random secret bytes. A player must preserve that secret until reveal.
+
+### Draw verification
+
+After entries close, the program invokes [ORAO v2](https://github.com/orao-network/solana-vrf) and stores the unique request account. It checks the owner, address, account discriminator and fulfillment state on settlement. A caller cannot pass a winner or supply the result in the instruction. An unrequested or still pending draw becomes refundable after five minutes. If fulfillment is already recorded when finalization runs, the result is used even when the worker was offline. Refund and fulfillment order depends on which transaction lands first.
+
+To reproduce a draw, fetch the recorded ORAO request. Hash the 32-byte round public key followed by the 64 fulfilled bytes with SHA-256. Read the first eight digest bytes as an unsigned little-endian integer. Drop the incomplete upper bucket by refunding if that value is at least floor(2^64 / range) × range. Otherwise take the remainder modulo the seat count, or 36 for dice. Dice use quotient and remainder on division by six, plus one. Coin Flip maps the side to player zero when it matches the host's choice.
+
+## Reproduce the tests
+
+Linux x64 was used with Node 24, Python 3.12 and curl. No wallet, seed phrase or SOL is required. The dependency fetch only reads public data.
+
+```sh
+python3 -m venv .venv
+. .venv/bin/activate
+python -m pip install -r requirements.txt
+npm ci --ignore-scripts
+python build.py
+sha256sum -c SHA256SUMS
+node fetch-oracle.mjs
+npm test
+python quote.py
+```
+
+The compiler is Zig's bundled Clang targeting BPF. The small test linker in build.py emits SBPF v0 and preserves syscall relocations. The compiled test ELF is 14,672 bytes. SHA256SUMS identifies the build tested here, not a deployed program. The read-only fetch checks the pinned external program hash before loading it. A future ORAO upgrade can make the fetch stop. Review any version change before updating the pin. The external program is not redistributed here. Tests run offline once dependencies are present.
+
+The 21 tests in [test.mjs](test.mjs) include a real ORAO program invocation with local test authorities signing in LiteSVM. Selected tests also supply controlled account fixtures to exercise exact dice and payout outcomes. These tests do not contact live oracle nodes or submit to a public cluster.
+
+## Before any public deployment
+
+- Independent review is needed for the C account parser and linker, authority and account checks, oracle integration, economic incentives, cancellation, payout ordering and operational risks. Test against the production validator toolchain and devnet. Check that a verified build matches the final deployed bytes and publish the program ID, upgrade authority, vault, mint and fee beneficiary.
+- The current 16-seat cap, separate RPS reveal period and fixed stakes are prototype choices. Any signer can create a new round. Add a canonical round registry with one official jackpot per interval and a scheduler before public use. There is no round or vault rent reclamation yet. Direct token transfers to the vault outside the join instruction do not create seats or refund rights.
+- Connect a wallet client, manage RPS secret recovery, run durable keepers and validate the complete deposit, payout, refund and reconciliation flow. Delivering funds currently requires a valid recipient token account. Use a separately controlled treasury and multisignature upgrade authority. No production credentials belong in Git.
+- The program cannot guarantee continuous network availability, fair oracle behavior or protection from colluding wallets. Publishing the code alone does not prove the hosted games run it.
+- quote.py calls getMinimumBalanceForRentExemption for loader-v3 program, program data, temporary upload buffer, round and token account sizes. The optional argument is a replacement binary size in bytes. The separate upload reserve is conservative and is not a permanent charge. Requote the final binary. Budget for ongoing validator fees, account creation, oracle requests, keeper operation and independent review separately.
